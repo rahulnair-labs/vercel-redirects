@@ -8,12 +8,15 @@ import {
   writeRedirectMap,
 } from "@/lib/global-config-store";
 import { invalidateSiteRedirectCache } from "@/lib/invalidate-site-redirect-cache";
+import { conflictResponse } from "@/lib/conflict-response";
+import { describeLoop, findRedirectLoop } from "@/lib/redirect-loops";
 import {
   normalizeSourcePath,
   redirectMapToRows,
   validateRedirectInput,
   type RedirectMap,
 } from "@/lib/redirects";
+import { getRedirectsVersion, isStaleVersion } from "@/lib/redirects-version";
 
 async function purgeSiteRedirectCacheAfterWrite() {
   const siteCache = await invalidateSiteRedirectCache();
@@ -66,6 +69,7 @@ export async function GET(request: NextRequest) {
       globalConfigId,
       redirects: redirectMapToRows(map),
       digest,
+      version: getRedirectsVersion(map),
     });
   } catch (error) {
     console.error("GET /api/redirects", error);
@@ -85,11 +89,14 @@ type UpsertBody = {
   status: number;
   globalConfigId?: string;
   previousSource?: string;
+  /** The `version` the page loaded; the save is refused if the rules changed since. */
+  expectedVersion?: string;
 };
 
 type DeleteBody = {
   source: string;
   globalConfigId?: string;
+  expectedVersion?: string;
 };
 
 async function loadMapForMutation(globalConfigId: string): Promise<RedirectMap> {
@@ -134,6 +141,9 @@ export async function POST(request: NextRequest) {
 
   try {
     const map = await loadMapForMutation(globalConfigId);
+    if (isStaleVersion(body.expectedVersion, map)) {
+      return conflictResponse();
+    }
     const previousSource = body.previousSource
       ? normalizeSourcePath(body.previousSource)
       : null;
@@ -141,6 +151,17 @@ export async function POST(request: NextRequest) {
       delete map[previousSource];
     }
     map[source] = { destination, status };
+
+    const loop = findRedirectLoop(map, source);
+    if (loop) {
+      return NextResponse.json(
+        {
+          error: `This would create a redirect loop: ${describeLoop(loop)}. Nothing was saved.`,
+        },
+        { status: 400 },
+      );
+    }
+
     await writeRedirectMap(map, globalConfigId);
     const siteCache = await purgeSiteRedirectCacheAfterWrite();
     const { map: updated, digest } = await readRedirectMap(globalConfigId);
@@ -148,6 +169,7 @@ export async function POST(request: NextRequest) {
       globalConfigId,
       redirects: redirectMapToRows(updated),
       digest,
+      version: getRedirectsVersion(updated),
       siteCacheRevalidated: siteCache.revalidated,
     });
   } catch (error) {
@@ -195,6 +217,9 @@ export async function DELETE(request: NextRequest) {
 
   try {
     const map = await loadMapForMutation(globalConfigId);
+    if (isStaleVersion(body.expectedVersion, map)) {
+      return conflictResponse();
+    }
     if (!map[source]) {
       return NextResponse.json(
         { error: `No redirect found for ${source}` },
@@ -209,6 +234,7 @@ export async function DELETE(request: NextRequest) {
       globalConfigId,
       redirects: redirectMapToRows(updated),
       digest,
+      version: getRedirectsVersion(updated),
       siteCacheRevalidated: siteCache.revalidated,
     });
   } catch (error) {
