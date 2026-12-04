@@ -7,6 +7,35 @@ export type RedirectRule = {
 
 export type RedirectMap = Record<string, RedirectRule>;
 
+/**
+ * Statuses the site proxy can issue (NextResponse.redirect). One list for the form, the API and the CSV import.
+ * 300/304/305/306 never fire on the site, so they are not accepted for new rules.
+ */
+export const SUPPORTED_REDIRECT_STATUSES: readonly number[] = [
+  301, 302, 303, 307, 308,
+];
+
+/** 302 is the safe default: browsers remember a 301, so a mistaken rule can outlive its deletion. */
+export const DEFAULT_REDIRECT_STATUS = 302;
+
+export const REDIRECT_STATUS_LABELS: Record<number, string> = {
+  301: "301 Permanent",
+  302: "302 Temporary",
+  303: "303 See Other",
+  307: "307 Temporary (keeps method)",
+  308: "308 Permanent (keeps method)",
+};
+
+/** Lower-cased, no trailing slash: the same comparison the site proxy uses. */
+export function canonicalSourceKey(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  return (trimmed || "/").toLowerCase();
+}
+
+/**
+ * Reading stays lenient (any 3xx) on purpose: a rule with an unusual status must not be dropped, and then
+ * silently deleted on the next save. New input is checked against SUPPORTED_REDIRECT_STATUSES instead.
+ */
 export function isRedirectRule(value: unknown): value is RedirectRule {
   if (!value || typeof value !== "object") return false;
   const rule = value as RedirectRule;
@@ -42,20 +71,55 @@ export function normalizeSourcePath(source: string): string {
   return trimmed;
 }
 
+/** Checks a source path (after normalizeSourcePath). Shared by the form, the API and the CSV import. */
+export function validateSourcePath(source: string): string | null {
+  if (!source.startsWith("/") || canonicalSourceKey(source) === "/") {
+    return 'Source path must start with / (e.g. /old-path); "/" itself is not allowed.';
+  }
+  if (/[?#]/.test(source)) {
+    return "Source can't contain ? or #; only paths are matched.";
+  }
+  if (/\s/.test(source)) {
+    return "Source can't contain spaces (use %20).";
+  }
+  return null;
+}
+
+/** Checks a destination: a site path (/…) or an http(s) URL. Shared by the form, the API and the CSV import. */
+export function validateDestination(destination: string): string | null {
+  const value = destination.trim();
+  if (!value) return "Destination is required";
+  if (value.startsWith("//")) {
+    return "Protocol-relative destinations (//host) aren't supported; use /path or https://…";
+  }
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      new URL(value);
+    } catch {
+      return "Destination is not a valid URL.";
+    }
+    return null;
+  }
+  if (!value.startsWith("/")) {
+    return "Destination must start with / or http(s)://.";
+  }
+  if (/\s/.test(value)) {
+    return "Destination can't contain spaces (use %20).";
+  }
+  return null;
+}
+
 export function validateRedirectInput(
   source: string,
   destination: string,
   status: number,
 ): string | null {
-  const normalizedSource = normalizeSourcePath(source);
-  if (!normalizedSource.startsWith("/") || normalizedSource === "/") {
-    return "Source path must start with / (e.g. /old-path)";
-  }
-  if (!destination.trim()) {
-    return "Destination is required";
-  }
-  if (!Number.isInteger(status) || status < 300 || status >= 400) {
-    return "Status must be an HTTP redirect code between 300 and 399";
+  const sourceError = validateSourcePath(normalizeSourcePath(source));
+  if (sourceError) return sourceError;
+  const destinationError = validateDestination(destination);
+  if (destinationError) return destinationError;
+  if (!SUPPORTED_REDIRECT_STATUSES.includes(status)) {
+    return `Status must be one of ${SUPPORTED_REDIRECT_STATUSES.join(", ")}`;
   }
   return null;
 }

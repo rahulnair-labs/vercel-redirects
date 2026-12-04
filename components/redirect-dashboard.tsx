@@ -2,8 +2,12 @@
 
 import { Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RedirectCsvImport } from "@/components/redirect-csv-import";
 import { SITE_GLOBAL_CONFIG_REDIRECTS_TAG } from "@/lib/invalidate-site-redirect-cache";
 import {
+  DEFAULT_REDIRECT_STATUS,
+  REDIRECT_STATUS_LABELS,
+  SUPPORTED_REDIRECT_STATUSES,
   findDuplicateRedirect,
   normalizeSourcePath,
 } from "@/lib/redirects";
@@ -29,6 +33,8 @@ type ApiListResponse = {
   configured: boolean;
   redirects: RedirectRow[];
   digest: string | null;
+  /** Fingerprint of the rules; sent back on save/delete/import so concurrent edits are detected. */
+  version?: string | null;
   globalConfigId?: string | null;
   message?: string;
   error?: string;
@@ -45,20 +51,29 @@ type GlobalConfigsResponse = {
 const defaultForm = {
   source: "",
   destination: "",
-  status: "301",
+  status: String(DEFAULT_REDIRECT_STATUS),
 };
+
+/** Default status first, then the rest in numeric order. */
+const STATUS_OPTIONS = [
+  DEFAULT_REDIRECT_STATUS,
+  ...SUPPORTED_REDIRECT_STATUSES.filter((s) => s !== DEFAULT_REDIRECT_STATUS),
+];
 
 const fieldInputClassName =
   "w-full rounded-md border border-[var(--color-border)] px-3 py-2.5 text-base";
 
 export function RedirectDashboard() {
   const [rows, setRows] = useState<RedirectRow[]>([]);
+  const [version, setVersion] = useState<string | null>(null);
   const [configured, setConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState(defaultForm);
   const [editingSource, setEditingSource] = useState<string | null>(null);
+  /** Set when an edited rule has a status the site can't issue; the form falls back to the default. */
+  const [replacedStatus, setReplacedStatus] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
@@ -153,6 +168,7 @@ export function RedirectDashboard() {
       }
       setConfigured(data.configured);
       setRows(data.redirects ?? []);
+      setVersion(data.version ?? null);
       if (!data.configured && data.message) {
         setError(data.message);
       }
@@ -209,6 +225,7 @@ export function RedirectDashboard() {
   const resetForm = () => {
     setForm(defaultForm);
     setEditingSource(null);
+    setReplacedStatus(null);
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -247,13 +264,20 @@ export function RedirectDashboard() {
           destination: form.destination,
           status: Number(form.status),
           ...(editingSource ? { previousSource: editingSource } : {}),
+          ...(version ? { expectedVersion: version } : {}),
         }),
       });
       const data = (await res.json()) as ApiListResponse & { error?: string };
+      if (res.status === 409) {
+        // Someone else changed the rules: reload so the list is current (load() clears the error first,
+        // then the message below is set).
+        void load();
+      }
       if (!res.ok) {
         throw new Error(data.error ?? "Failed to save redirect");
       }
       setRows(data.redirects ?? []);
+      setVersion(data.version ?? null);
       resetForm();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save redirect");
@@ -263,11 +287,13 @@ export function RedirectDashboard() {
   };
 
   const startEdit = (row: RedirectRow) => {
+    const supported = SUPPORTED_REDIRECT_STATUSES.includes(row.status);
     setEditingSource(row.source);
+    setReplacedStatus(supported ? null : row.status);
     setForm({
       source: row.source,
       destination: row.destination,
-      status: "301",
+      status: String(supported ? row.status : DEFAULT_REDIRECT_STATUS),
     });
   };
 
@@ -312,13 +338,19 @@ export function RedirectDashboard() {
         body: JSON.stringify({
           source,
           globalConfigId: selectedGlobalConfigId,
+          ...(version ? { expectedVersion: version } : {}),
         }),
       });
       const data = (await res.json()) as ApiListResponse & { error?: string };
+      if (res.status === 409) {
+        void load();
+        setDeleteCandidate(null);
+      }
       if (!res.ok) {
         throw new Error(data.error ?? "Failed to delete redirect");
       }
       setRows(data.redirects ?? []);
+      setVersion(data.version ?? null);
       setDeleteCandidate(null);
       if (editingSource === source) {
         resetForm();
@@ -445,10 +477,18 @@ export function RedirectDashboard() {
             <select
               className={fieldInputClassName}
               value={form.status}
+              onChange={(e) => {
+                setReplacedStatus(null);
+                setForm((f) => ({ ...f, status: e.target.value }));
+              }}
               disabled={!configured || saving || !selectedGlobalConfigId}
-              aria-readonly
             >
-              <option value="301">301 Permanent</option>
+              {STATUS_OPTIONS.map((code) => (
+                <option key={code} value={String(code)}>
+                  {REDIRECT_STATUS_LABELS[code] ?? code}
+                  {code === DEFAULT_REDIRECT_STATUS ? " (recommended)" : ""}
+                </option>
+              ))}
             </select>
           </label>
           <div className="flex flex-wrap gap-2 sm:col-span-1 lg:col-span-1 lg:items-end">
@@ -471,6 +511,18 @@ export function RedirectDashboard() {
             ) : null}
           </div>
         </form>
+        <p className="mt-3 text-sm text-[var(--color-muted-foreground)]">
+          Use <strong>302</strong> unless the move is permanent. Browsers
+          remember a <strong>301</strong>, so a mistaken one keeps working for
+          visitors even after you delete the rule.
+        </p>
+        {replacedStatus !== null ? (
+          <p className="mt-2 text-sm text-amber-800" role="status">
+            This rule used status {replacedStatus}, which the site can&apos;t
+            issue. The status was set to {DEFAULT_REDIRECT_STATUS}; check it
+            before saving.
+          </p>
+        ) : null}
         {!selectedGlobalConfigId ? (
           <p className="mt-3 text-sm text-[var(--color-muted-foreground)]">
             Select a Global Config above. Set <code>VERCEL_API_TOKEN</code>{" "}
@@ -479,6 +531,18 @@ export function RedirectDashboard() {
           </p>
         ) : null}
       </section>
+
+      <RedirectCsvImport
+        globalConfigId={selectedGlobalConfigId}
+        version={version}
+        disabled={!configured || saving || !selectedGlobalConfigId}
+        onImported={(importedRows, importedVersion) => {
+          setRows(importedRows);
+          setVersion(importedVersion);
+          resetForm();
+        }}
+        onConflict={() => void load()}
+      />
 
       <section className="rounded-lg border border-[var(--color-border)]">
         <div className="flex flex-col gap-3 border-b border-[var(--color-border)] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
